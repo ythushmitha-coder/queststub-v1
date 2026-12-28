@@ -27,6 +27,8 @@ pub struct Banlist {
     pub banned_ids: Vec<BannedEntry>,
     #[serde(default)]
     pub message: Option<String>,
+    #[serde(default)]
+    pub rev: Option<String>,
 }
 
 /// Read Windows MachineGuid from HKLM\SOFTWARE\Microsoft\Cryptography and return a one-way SHA-256 hash.
@@ -101,14 +103,7 @@ fn parse_semver(v: &str) -> (u64, u64, u64) {
     (major, minor, patch)
 }
 
-/// Evaluate a parsed banlist against `(device_id, app_version)`.
-pub fn evaluate_banlist(
-    raw_json: &[u8],
-    device_id: &str,
-    app_version: &str,
-) -> Result<(), StubError> {
-    let list: Banlist = serde_json::from_slice(raw_json)
-        .map_err(|_| StubError::new("Access verification failed (invalid banlist format)."))?;
+fn check_banlist_struct(list: &Banlist, device_id: &str, app_version: &str) -> Result<(), StubError> {
     let default_msg = list
         .message
         .as_deref()
@@ -144,22 +139,107 @@ pub fn evaluate_banlist(
     Ok(())
 }
 
-fn build_check_url(base_url: &str, device_id: &str, app_version: &str) -> String {
+/// Evaluate a parsed banlist against `(device_id, app_version)`.
+pub fn evaluate_banlist(
+    raw_json: &[u8],
+    device_id: &str,
+    app_version: &str,
+) -> Result<(), StubError> {
+    let list: Banlist = serde_json::from_slice(raw_json)
+        .map_err(|_| StubError::new("Access verification failed (invalid banlist format)."))?;
+    check_banlist_struct(&list, device_id, app_version)
+}
+
+fn sanitize_query_val(s: &str, allow_dot: bool) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || (allow_dot && *c == '.'))
+        .collect()
+}
+
+fn build_access_url(
+    base_url: &str,
+    device_id: &str,
+    app_version: &str,
+    known_rev: Option<&str>,
+) -> (String, i32) {
     if !base_url.contains("/api/check") {
-        return base_url.to_string();
+        return (base_url.to_string(), 10_000);
+    }
+    let clean_id = sanitize_query_val(device_id, false);
+    let clean_ver = sanitize_query_val(app_version, true);
+    if let Some(rev) = known_rev {
+        let wait_base = base_url.replacen("/api/check", "/api/wait", 1);
+        let sep = if wait_base.contains('?') { '&' } else { '?' };
+        let clean_rev = sanitize_query_val(rev, false);
+        return (
+            format!("{wait_base}{sep}device_id={clean_id}&version={clean_ver}&rev={clean_rev}"),
+            35_000,
+        );
     }
     let sep = if base_url.contains('?') { '&' } else { '?' };
-    let clean_id: String = device_id
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    let clean_ver: String = app_version
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
-        .collect();
-    format!("{base_url}{sep}device_id={clean_id}&version={clean_ver}")
+    (
+        format!("{base_url}{sep}device_id={clean_id}&version={clean_ver}"),
+        10_000,
+    )
+}
+
+/// Run a single fail-closed access check or long-poll watch step.
+/// Returns `(updated_rev, access_result)`.
+pub fn watch_access_step(
+    banlist_url: &str,
+    device_id: &str,
+    app_version: &str,
+    known_rev: Option<&str>,
+    transport: &dyn HttpTransport,
+) -> (Option<String>, Result<(), StubError>) {
+    let (url, read_timeout_ms) = build_access_url(banlist_url, device_id, app_version, known_rev);
+    let fallback_rev = known_rev.map(str::to_string);
+    let resp = match transport.get(&HttpRequest {
+        url,
+        if_none_match: None,
+        if_modified_since: None,
+        connect_timeout_ms: CONNECT_TIMEOUT_MS,
+        read_timeout_ms,
+    }) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                fallback_rev,
+                Err(StubError::new(format!(
+                    "Access check failed (internet connection required): {e}"
+                ))),
+            );
+        }
+    };
+
+    if resp.status != 200 {
+        return (
+            fallback_rev,
+            Err(StubError::new(format!(
+                "Access check failed (server returned HTTP {}).",
+                resp.status
+            ))),
+        );
+    }
+
+    let decoded = match crate::gamelist::decompress_if_gzip(&resp.body, resp.content_encoding.as_deref()) {
+        Ok(d) => d,
+        Err(e) => return (fallback_rev, Err(e)),
+    };
+
+    let list: Banlist = match serde_json::from_slice(&decoded) {
+        Ok(l) => l,
+        Err(_) => {
+            return (
+                fallback_rev,
+                Err(StubError::new("Access verification failed (invalid banlist format).")),
+            );
+        }
+    };
+
+    let next_rev = list.rev.clone().or(fallback_rev);
+    (next_rev, check_banlist_struct(&list, device_id, app_version))
 }
 
 /// Fail-closed remote access check. Rejects if unreachable, invalid JSON, or banned.
@@ -169,28 +249,5 @@ pub fn check_access(
     app_version: &str,
     transport: &dyn HttpTransport,
 ) -> Result<(), StubError> {
-    let url = build_check_url(banlist_url, device_id, app_version);
-    let resp = transport
-        .get(&HttpRequest {
-            url,
-            if_none_match: None,
-            if_modified_since: None,
-            connect_timeout_ms: CONNECT_TIMEOUT_MS,
-            read_timeout_ms: 10_000,
-        })
-        .map_err(|e| {
-            StubError::new(format!(
-                "Access check failed (internet connection required): {e}"
-            ))
-        })?;
-
-    if resp.status != 200 {
-        return Err(StubError::new(format!(
-            "Access check failed (server returned HTTP {}).",
-            resp.status
-        )));
-    }
-
-    let decoded = crate::gamelist::decompress_if_gzip(&resp.body, resp.content_encoding.as_deref())?;
-    evaluate_banlist(&decoded, device_id, app_version)
+    watch_access_step(banlist_url, device_id, app_version, None, transport).1
 }

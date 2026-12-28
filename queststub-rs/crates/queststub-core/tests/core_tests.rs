@@ -13,8 +13,8 @@ use queststub_core::runner::{ProcessHandle, ProcessSpawner, Runner};
 use queststub_core::{
     check_access, default_exe_name, device_id_hash, evaluate_banlist, fetch_game_icon,
     find_by_id, load_game_list, meta_cache_path, parse_games, parse_sha256_manifest,
-    parsed_cache_path, search, sha256_hex, split_exe_name, stub_target, HttpRequest, HttpResponse,
-    HttpTransport, LoadSource, StubError,
+    parsed_cache_path, search, sha256_hex, split_exe_name, stub_target, watch_access_step,
+    HttpRequest, HttpResponse, HttpTransport, LoadSource, StubError,
 };
 
 struct TempDir(PathBuf);
@@ -498,6 +498,41 @@ fn banlist_fail_closed_and_matching() {
         }),
     };
     assert!(check_access("https://example.com/api/check", &dev, "1.0.0", &t_gz).is_ok());
+
+    // Live watch_access_step transitions from /api/check (None rev) -> /api/wait (Some rev) and catches ban
+    let dev_clone = dev.clone();
+    let t_watch = MockTransport {
+        calls: Cell::new(0),
+        last_req: Default::default(),
+        handler: Box::new(move |req| {
+            if req.url.contains("/api/wait") {
+                assert!(req.url.contains("rev=42"));
+                let body = format!(r#"{{"rev":"43","banned_ids":[{{"id":"{dev_clone}","reason":"Banned live"}}]}}"#);
+                Ok(HttpResponse {
+                    status: 200,
+                    body: body.into_bytes(),
+                    content_encoding: None,
+                    etag: None,
+                    last_modified: None,
+                })
+            } else {
+                assert!(req.url.contains("/api/check"));
+                Ok(HttpResponse {
+                    status: 200,
+                    body: br#"{"rev":"42","banned_ids":[]}"#.to_vec(),
+                    content_encoding: None,
+                    etag: None,
+                    last_modified: None,
+                })
+            }
+        }),
+    };
+    let (rev1, r1) = watch_access_step("https://example.com/api/check", &dev, "1.0.0", None, &t_watch);
+    assert!(r1.is_ok());
+    assert_eq!(rev1.as_deref(), Some("42"));
+    let (rev2, r2) = watch_access_step("https://example.com/api/check", &dev, "1.0.0", rev1.as_deref(), &t_watch);
+    assert_eq!(rev2.as_deref(), Some("43"));
+    assert_eq!(r2.unwrap_err().to_string(), "Banned live");
 }
 
 #[test]

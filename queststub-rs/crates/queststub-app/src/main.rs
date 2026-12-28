@@ -7,15 +7,15 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use queststub_core::gamelist::{now_unix_secs, WinHttpTransport};
 use queststub_core::{
-    check_access, default_exe_name, device_id_hash, fetch_game_icon, find_by_id, is_valid_app_id,
-    load_cached_games, load_game_file, refresh_game_list, search_indices, DiscordRpc, ExeEntry,
-    Game, LoadSource, Runner, StdPipeConnector, StdProcessSpawner, CACHE_TTL_SECS,
-    DEFAULT_BANLIST_URL, DETECTABLE_URL,
+    default_exe_name, device_id_hash, fetch_game_icon, find_by_id, is_valid_app_id,
+    load_cached_games, load_game_file, refresh_game_list, search_indices, watch_access_step,
+    DiscordRpc, ExeEntry, Game, LoadSource, Runner, StdPipeConnector, StdProcessSpawner,
+    CACHE_TTL_SECS, DEFAULT_BANLIST_URL, DETECTABLE_URL,
 };
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
@@ -301,7 +301,7 @@ struct AppState {
     banlist_url: String,
     access: AccessState,
     access_notified: bool,
-    tick_count: u64,
+    access_stop: Arc<AtomicBool>,
     log_text: String,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
@@ -828,17 +828,43 @@ impl AppState {
         });
     }
 
-    fn spawn_access_check(&self) {
+    fn start_access_watcher(&self) {
         let url = self.banlist_url.clone();
         let dev = self.device_id.clone();
         let tx = self.tx.clone();
         let hwnd_raw = self.hwnd;
+        let stop = self.access_stop.clone();
         thread::spawn(move || {
-            let res = check_access(&url, &dev, env!("CARGO_PKG_VERSION"), &WinHttpTransport)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(WorkerMsg::AccessChecked(res));
-            unsafe {
-                PostMessageW(hwnd_raw as HWND, WM_APP_WORKER, 0, 0);
+            let mut known_rev: Option<String> = None;
+            let mut first = true;
+            while !stop.load(Ordering::Relaxed) {
+                let (next_rev, res) = watch_access_step(
+                    &url,
+                    &dev,
+                    env!("CARGO_PKG_VERSION"),
+                    known_rev.as_deref(),
+                    &WinHttpTransport,
+                );
+                let got_rev = next_rev.is_some();
+                let is_ok = res.is_ok();
+                known_rev = next_rev;
+
+                let _ = tx.send(WorkerMsg::AccessChecked(res.map_err(|e| e.to_string())));
+                unsafe {
+                    PostMessageW(hwnd_raw as HWND, WM_APP_WORKER, 0, 0);
+                }
+
+                // Back off 2.5s only on transport/HTTP errors or static JSON URLs without rev long-polling.
+                if !url.contains("/api/check") || (!is_ok && !got_rev) {
+                    let delay_ms = if first { 1500 } else { 2500 };
+                    for _ in 0..(delay_ms / 250) {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+                first = false;
             }
         });
     }
@@ -1022,6 +1048,7 @@ impl AppState {
                         self.push_rpc_ui(effects);
                     }
                     Err(reason) => {
+                        let changed = !matches!(&self.access, AccessState::Denied(prev) if prev == &reason);
                         self.access = AccessState::Denied(reason.clone());
                         if !self.runner.running.is_empty() {
                             self.runner.stop_all();
@@ -1033,7 +1060,9 @@ impl AppState {
                         }
                         effects.push(UiEffect::EnableStart(false));
                         self.push_rpc_ui(effects);
-                        self.push_log(&format!("ACCESS DENIED: {reason}"), effects);
+                        if changed {
+                            self.push_log(&format!("ACCESS DENIED: {reason}"), effects);
+                        }
                         if !self.access_notified {
                             self.access_notified = true;
                             effects.push(UiEffect::ShowAccessDenied {
@@ -1048,10 +1077,6 @@ impl AppState {
     }
 
     fn tick(&mut self, effects: &mut Vec<UiEffect>) {
-        self.tick_count = self.tick_count.wrapping_add(1);
-        if self.tick_count % 1200 == 0 {
-            self.spawn_access_check();
-        }
         let reaped = self.runner.reap();
         for s in reaped {
             if let Some(pos) = self.run_keys.iter().position(|k| k == &s.key) {
@@ -1640,7 +1665,7 @@ unsafe fn init_ui(hwnd: HWND) {
         banlist_url,
         access: AccessState::Checking,
         access_notified: false,
-        tick_count: 0,
+        access_stop: Arc::new(AtomicBool::new(false)),
         log_text: String::new(),
         tx,
         rx,
@@ -1652,7 +1677,7 @@ unsafe fn init_ui(hwnd: HWND) {
     if !stub_file.is_file() {
         st.push_log("WARNING: stub.exe is missing next to QuestStub.exe.", &mut effects);
     }
-    st.spawn_access_check();
+    st.start_access_watcher();
     st.reload_list(false, &mut effects);
 
     STATE.with(|c| *c.borrow_mut() = Some(st));
@@ -1949,7 +1974,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_TICK);
             STATE.with(|c| {
-                c.borrow_mut().take();
+                if let Some(st) = c.borrow_mut().take() {
+                    st.access_stop.store(true, Ordering::Relaxed);
+                }
             });
             let old = LOGO_HBITMAP.swap(0, Ordering::SeqCst);
             if old != 0 {

@@ -166,7 +166,9 @@ fn winhttp_get(req: &HttpRequest) -> Result<HttpResponse, StubError> {
     } else {
         0
     };
-    let is_access_check = req.url.ends_with("banlist.json") || req.url.contains("/api/check");
+    let is_access_check = req.url.ends_with("banlist.json")
+        || req.url.contains("/api/check")
+        || req.url.contains("/api/wait");
     if is_access_check {
         flags |= WINHTTP_FLAG_REFRESH;
     }
