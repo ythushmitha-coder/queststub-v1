@@ -1195,7 +1195,7 @@ impl AppState {
         effects.push(UiEffect::SetText(
             IDC_SET_DISC_INFO,
             format!(
-                "Device ID: {}\n{disc_line}\nYour active Discord username/ID is sent to the admin verification console when running games.",
+                "Device ID: {}\n{disc_line}\nYour Device ID and active Discord username/ID are verified online for access and safety.",
                 self.device_id
             ),
         ));
@@ -2005,7 +2005,7 @@ unsafe fn init_ui(hwnd: HWND) {
     let apply_btn = add(IDC_SET_APPLY_BTN, "BUTTON", "Update Now", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, font_regular);
     set_theme(apply_btn, "DarkMode_Explorer");
     EnableWindow(apply_btn, 0);
-    add(IDC_SET_DISC_TITLE, "STATIC", "Device & Discord Verification", SS_LEFT_STYLE, 0, font_bold);
+    add(IDC_SET_DISC_TITLE, "STATIC", "Account && Device Verification", SS_LEFT_STYLE, 0, font_bold);
     add(IDC_SET_DISC_INFO, "STATIC", "", SS_LEFT_STYLE, 0, font_regular);
     let set_copy_btn = add(IDC_SET_COPY_BTN, "BUTTON", "Copy Device ID", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, font_regular);
     set_theme(set_copy_btn, "DarkMode_Explorer");
