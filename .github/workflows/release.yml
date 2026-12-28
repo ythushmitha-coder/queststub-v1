@@ -14,7 +14,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
 
       - name: Install Rust (GNU target)
         uses: dtolnay/rust-toolchain@stable

@@ -4,7 +4,7 @@ use crate::gamelist::{sha256_hex, CONNECT_TIMEOUT_MS};
 use crate::{HttpRequest, HttpTransport, StubError};
 
 pub const DEFAULT_BANLIST_URL: &str =
-    "https://raw.githubusercontent.com/ythushmitha-coder/queststub-v1/main/banlist.json";
+    "https://queststub-admin.yasiruthushmitha.workers.dev/api/check";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -144,16 +144,35 @@ pub fn evaluate_banlist(
     Ok(())
 }
 
-/// Fail-closed remote banlist check. Rejects if unreachable, invalid JSON, or banned.
+fn build_check_url(base_url: &str, device_id: &str, app_version: &str) -> String {
+    if !base_url.contains("/api/check") {
+        return base_url.to_string();
+    }
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    let clean_id: String = device_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let clean_ver: String = app_version
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
+        .collect();
+    format!("{base_url}{sep}device_id={clean_id}&version={clean_ver}")
+}
+
+/// Fail-closed remote access check. Rejects if unreachable, invalid JSON, or banned.
 pub fn check_access(
     banlist_url: &str,
     device_id: &str,
     app_version: &str,
     transport: &dyn HttpTransport,
 ) -> Result<(), StubError> {
+    let url = build_check_url(banlist_url, device_id, app_version);
     let resp = transport
         .get(&HttpRequest {
-            url: banlist_url.to_string(),
+            url,
             if_none_match: None,
             if_modified_since: None,
             connect_timeout_ms: CONNECT_TIMEOUT_MS,
@@ -172,5 +191,6 @@ pub fn check_access(
         )));
     }
 
-    evaluate_banlist(&resp.body, device_id, app_version)
+    let decoded = crate::gamelist::decompress_if_gzip(&resp.body, resp.content_encoding.as_deref())?;
+    evaluate_banlist(&decoded, device_id, app_version)
 }

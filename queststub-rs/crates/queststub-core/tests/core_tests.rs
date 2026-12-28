@@ -480,6 +480,24 @@ fn banlist_fail_closed_and_matching() {
         }),
     };
     assert!(check_access("https://example.com/banlist.json", &dev, "1.0.0", &t_404).is_err());
+
+    // Gzip-compressed response + /api/check query params
+    let t_gz = MockTransport {
+        calls: Cell::new(0),
+        last_req: Default::default(),
+        handler: Box::new(|req| {
+            assert!(req.url.contains("device_id="));
+            assert!(req.url.contains("version=1.0.0"));
+            Ok(HttpResponse {
+                status: 200,
+                body: gzip_bytes(br#"{"kill_switch":false,"min_version":"1.0.0","banned_ids":[]}"#),
+                content_encoding: Some("gzip".into()),
+                etag: None,
+                last_modified: None,
+            })
+        }),
+    };
+    assert!(check_access("https://example.com/api/check", &dev, "1.0.0", &t_gz).is_ok());
 }
 
 #[test]

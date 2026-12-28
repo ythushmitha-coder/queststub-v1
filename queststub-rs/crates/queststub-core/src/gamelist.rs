@@ -166,7 +166,8 @@ fn winhttp_get(req: &HttpRequest) -> Result<HttpResponse, StubError> {
     } else {
         0
     };
-    if req.url.ends_with("banlist.json") {
+    let is_access_check = req.url.ends_with("banlist.json") || req.url.contains("/api/check");
+    if is_access_check {
         flags |= WINHTTP_FLAG_REFRESH;
     }
     let hreq = HandleGuard(unsafe {
@@ -187,7 +188,7 @@ fn winhttp_get(req: &HttpRequest) -> Result<HttpResponse, StubError> {
         )));
     }
 
-    let mut hdr_lines = if req.url.ends_with("banlist.json") {
+    let mut hdr_lines = if is_access_check {
         String::from("Accept-Encoding: gzip\r\nCache-Control: no-cache\r\n")
     } else {
         String::from("Accept-Encoding: gzip\r\n")
@@ -578,11 +579,12 @@ pub fn load_cached_games(cache_path: &Path, now_secs: f64) -> Option<(Vec<Game>,
     Some((games, age))
 }
 
-fn decompress_if_gzip(body: &[u8], content_encoding: Option<&str>) -> Result<Vec<u8>, StubError> {
+pub(crate) fn decompress_if_gzip(body: &[u8], content_encoding: Option<&str>) -> Result<Vec<u8>, StubError> {
     let is_gz = content_encoding
         .unwrap_or("")
         .split(',')
-        .any(|tok| tok.trim().eq_ignore_ascii_case("gzip"));
+        .any(|tok| tok.trim().eq_ignore_ascii_case("gzip"))
+        || body.starts_with(&[0x1f, 0x8b]);
     if !is_gz {
         return Ok(body.to_vec());
     }
