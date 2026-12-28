@@ -1,0 +1,10 @@
+# Build outputs & runtime caches
+queststub-rs/target/
+dist/
+games/
+icons/
+gamelist-cache*.json
+__pycache__/
+*.pyc
+*.tmp
+installer-source.txt
