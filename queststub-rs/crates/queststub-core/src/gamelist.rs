@@ -77,6 +77,60 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 #[cfg(windows)]
 fn winhttp_get(req: &HttpRequest) -> Result<HttpResponse, StubError> {
+    let is_access_check = req.url.ends_with("banlist.json")
+        || req.url.contains("/api/check")
+        || req.url.contains("/api/wait");
+    let mut hdr_lines = if is_access_check {
+        String::from("Accept-Encoding: gzip\r\nCache-Control: no-cache\r\n")
+    } else {
+        String::from("Accept-Encoding: gzip\r\n")
+    };
+    if let Some(etag) = &req.if_none_match {
+        hdr_lines.push_str(&format!("If-None-Match: {etag}\r\n"));
+    }
+    if let Some(lm) = &req.if_modified_since {
+        hdr_lines.push_str(&format!("If-Modified-Since: {lm}\r\n"));
+    }
+    winhttp_send(
+        "GET",
+        &req.url,
+        &hdr_lines,
+        None,
+        req.connect_timeout_ms,
+        req.read_timeout_ms,
+        is_access_check,
+    )
+}
+
+/// Perform an HTTPS JSON POST via WinHTTP.
+#[cfg(windows)]
+pub fn winhttp_post_json(url: &str, json_body: &[u8]) -> Result<HttpResponse, StubError> {
+    winhttp_send(
+        "POST",
+        url,
+        "Content-Type: application/json\r\nAccept-Encoding: gzip\r\n",
+        Some(json_body),
+        CONNECT_TIMEOUT_MS,
+        10_000,
+        true,
+    )
+}
+
+#[cfg(not(windows))]
+pub fn winhttp_post_json(_url: &str, _json_body: &[u8]) -> Result<HttpResponse, StubError> {
+    Err(StubError::new("WinHTTP is only supported on Windows"))
+}
+
+#[cfg(windows)]
+fn winhttp_send(
+    verb: &str,
+    url: &str,
+    hdr_lines: &str,
+    body_opt: Option<&[u8]>,
+    connect_timeout_ms: i32,
+    read_timeout_ms: i32,
+    refresh: bool,
+) -> Result<HttpResponse, StubError> {
     use std::ptr;
     use windows_sys::Win32::Networking::WinHttp::*;
 
@@ -91,7 +145,7 @@ fn winhttp_get(req: &HttpRequest) -> Result<HttpResponse, StubError> {
         }
     }
 
-    let url_w = to_wide(&req.url);
+    let url_w = to_wide(url);
     let mut host_buf = vec![0u16; 256];
     let mut path_buf = vec![0u16; 2048];
     let mut comps = URL_COMPONENTS {
@@ -144,10 +198,10 @@ fn winhttp_get(req: &HttpRequest) -> Result<HttpResponse, StubError> {
     unsafe {
         WinHttpSetTimeouts(
             session.0,
-            req.connect_timeout_ms,
-            req.connect_timeout_ms,
-            req.read_timeout_ms,
-            req.read_timeout_ms,
+            connect_timeout_ms,
+            connect_timeout_ms,
+            read_timeout_ms,
+            read_timeout_ms,
         );
     }
 
@@ -160,16 +214,13 @@ fn winhttp_get(req: &HttpRequest) -> Result<HttpResponse, StubError> {
         )));
     }
 
-    let verb_w = to_wide("GET");
+    let verb_w = to_wide(verb);
     let mut flags = if comps.nScheme == 2 {
         WINHTTP_FLAG_SECURE
     } else {
         0
     };
-    let is_access_check = req.url.ends_with("banlist.json")
-        || req.url.contains("/api/check")
-        || req.url.contains("/api/wait");
-    if is_access_check {
+    if refresh {
         flags |= WINHTTP_FLAG_REFRESH;
     }
     let hreq = HandleGuard(unsafe {
@@ -190,27 +241,20 @@ fn winhttp_get(req: &HttpRequest) -> Result<HttpResponse, StubError> {
         )));
     }
 
-    let mut hdr_lines = if is_access_check {
-        String::from("Accept-Encoding: gzip\r\nCache-Control: no-cache\r\n")
-    } else {
-        String::from("Accept-Encoding: gzip\r\n")
+    let hdr_w = to_wide(hdr_lines);
+    let (post_ptr, post_len) = match body_opt {
+        Some(b) if !b.is_empty() => (b.as_ptr().cast::<core::ffi::c_void>(), b.len() as u32),
+        _ => (ptr::null(), 0),
     };
-    if let Some(etag) = &req.if_none_match {
-        hdr_lines.push_str(&format!("If-None-Match: {etag}\r\n"));
-    }
-    if let Some(lm) = &req.if_modified_since {
-        hdr_lines.push_str(&format!("If-Modified-Since: {lm}\r\n"));
-    }
-    let hdr_w = to_wide(&hdr_lines);
 
     let sent = unsafe {
         WinHttpSendRequest(
             hreq.0,
             hdr_w.as_ptr(),
             u32::MAX,
-            ptr::null(),
-            0,
-            0,
+            post_ptr,
+            post_len,
+            post_len,
             0,
         )
     };
@@ -388,7 +432,7 @@ fn mtime_secs(meta: &fs::Metadata) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), StubError> {
+pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), StubError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;

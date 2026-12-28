@@ -11,10 +11,12 @@ use flate2::Compression;
 use queststub_core::rpc::{DiscordRpc, PipeConnector, PipeStream};
 use queststub_core::runner::{ProcessHandle, ProcessSpawner, Runner};
 use queststub_core::{
-    check_access, default_exe_name, device_id_hash, evaluate_banlist, fetch_game_icon,
-    find_by_id, load_game_list, meta_cache_path, parse_games, parse_sha256_manifest,
-    parsed_cache_path, search, sha256_hex, split_exe_name, stub_target, watch_access_status,
-    watch_access_step, HttpRequest, HttpResponse, HttpTransport, LoadSource, StubError,
+    check_access, default_exe_name, device_id_hash, evaluate_banlist,
+    evaluate_update_requirement, fetch_game_icon, find_by_id, load_game_list, load_settings,
+    meta_cache_path, parse_games, parse_iso8601_utc, parse_sha256_manifest, parsed_cache_path,
+    probe_discord_user, save_settings, search, sha256_hex, split_exe_name, stub_target,
+    watch_access_status, watch_access_step, AppSettings, HttpRequest, HttpResponse, HttpTransport,
+    LoadSource, StubError, UpdatePolicy, UpdateState,
 };
 
 struct TempDir(PathBuf);
@@ -336,7 +338,7 @@ fn default_exe_and_discord_rpc_test() {
     impl PipeConnector for FakeConn {
         fn open(&self, _path: &str) -> Result<Box<dyn PipeStream>, io::Error> {
             let mut reads = VecDeque::new();
-            reads.extend(frame(0, r#"{"evt":"READY"}"#));
+            reads.extend(frame(0, r#"{"evt":"READY","data":{"user":{"id":"9876543210","username":"yasiru_dev","global_name":"Yasiru"}}}"#));
             reads.extend(frame(1, r#"{"cmd":"SET_ACTIVITY"}"#));
             Ok(Box::new(FakePipe {
                 reads,
@@ -349,9 +351,17 @@ fn default_exe_and_discord_rpc_test() {
     let mut rpc = DiscordRpc::new(Box::new(FakeConn(writes.clone())));
     rpc.start("1499976477939077171", "Assassin's Creed Black Flag Resynced").unwrap();
     assert!(rpc.active());
+    let u = rpc.user.as_ref().expect("Discord user should be extracted from READY");
+    assert_eq!(u.id, "9876543210");
+    assert_eq!(u.username, "yasiru_dev");
+    assert_eq!(u.global_name, "Yasiru");
     assert!(!writes.lock().unwrap().is_empty());
     assert!(rpc.stop());
     assert!(!rpc.active());
+
+    let probed = probe_discord_user("1499976477939077171", &FakeConn(writes)).unwrap();
+    assert_eq!(probed.id, "9876543210");
+    assert_eq!(probed.username, "yasiru_dev");
 }
 
 #[test]
@@ -575,6 +585,59 @@ fn runner_purge_on_ban_stops_and_deletes_games() {
     assert!(!games.join("222222222").exists());
     assert!(!*procs.lock().unwrap()[0].lock().unwrap());
     assert!(!*procs.lock().unwrap()[1].lock().unwrap());
+}
+
+#[test]
+fn update_policy_settings_and_two_day_deadline() {
+    let tmp = TempDir::new("qs_upd");
+    let settings_path = tmp.path().join("settings.json");
+
+    let mut settings = load_settings(&settings_path);
+    assert!(settings.auto_update);
+    settings.auto_update = false;
+    save_settings(&settings_path, &settings).unwrap();
+    let mut reloaded = load_settings(&settings_path);
+    assert!(!reloaded.auto_update);
+
+    let released_iso = "2026-12-28T00:00:00Z";
+    let t0 = parse_iso8601_utc(released_iso).unwrap();
+    assert_eq!(parse_iso8601_utc("2026-12-28 00:00:00"), Some(t0));
+
+    let policy = UpdatePolicy {
+        latest_version: "1.0.5".to_string(),
+        latest_released_at: Some(released_iso.to_string()),
+        force_after_days: 2.0,
+        release_url: "https://example.com/releases".to_string(),
+    };
+
+    // Already on 1.0.5 -> UpToDate
+    assert_eq!(
+        evaluate_update_requirement("1.0.5", &policy, &mut reloaded, &settings_path, t0),
+        UpdateState::UpToDate
+    );
+
+    // 1.0.4 with auto_update=false and < 2 days -> Available
+    let st_day1 = evaluate_update_requirement("1.0.4", &policy, &mut reloaded, &settings_path, t0 + 86_400.0);
+    match st_day1 {
+        UpdateState::Available { remaining_secs, .. } => assert!((remaining_secs - 86_400.0).abs() < 1.0),
+        other => panic!("expected Available, got {other:?}"),
+    }
+
+    // 1.0.4 with auto_update=false and >= 2 days -> MandatoryAuto { overdue: true }
+    let st_day2 = evaluate_update_requirement("1.0.4", &policy, &mut reloaded, &settings_path, t0 + 172_805.0);
+    match st_day2 {
+        UpdateState::MandatoryAuto { overdue, .. } => assert!(overdue),
+        other => panic!("expected MandatoryAuto overdue, got {other:?}"),
+    }
+
+    // 1.0.4 with auto_update=true immediately -> MandatoryAuto { overdue: false }
+    reloaded.auto_update = true;
+    let st_auto = evaluate_update_requirement("1.0.4", &policy, &mut reloaded, &settings_path, t0 + 60.0);
+    match st_auto {
+        UpdateState::MandatoryAuto { overdue, .. } => assert!(!overdue),
+        other => panic!("expected MandatoryAuto immediate, got {other:?}"),
+    }
+    let _ = AppSettings::default();
 }
 
 #[test]

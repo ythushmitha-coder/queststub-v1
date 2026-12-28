@@ -50,11 +50,86 @@ fn ipc_recv(pipe: &mut dyn PipeStream) -> Result<(u32, Value), StubError> {
     Ok((op, val))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscordUser {
+    pub id: String,
+    pub username: String,
+    pub global_name: String,
+}
+
+fn extract_discord_user(val: &Value) -> Option<DiscordUser> {
+    let u = val.pointer("/data/user")?.as_object()?;
+    let id = u.get("id")?.as_str()?.trim();
+    let username = u.get("username")?.as_str()?.trim();
+    if id.is_empty() || username.is_empty() {
+        return None;
+    }
+    let global_name = u
+        .get("global_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    Some(DiscordUser {
+        id: id.to_string(),
+        username: username.to_string(),
+        global_name,
+    })
+}
+
+fn connect_and_handshake(
+    gid: &str,
+    connector: &dyn PipeConnector,
+) -> Result<(Box<dyn PipeStream>, Option<DiscordUser>), StubError> {
+    let mut pipe: Option<Box<dyn PipeStream>> = None;
+    let mut last_err = None;
+    for i in 0..10 {
+        let path = format!(r"\\.\pipe\discord-ipc-{i}");
+        match connector.open(&path) {
+            Ok(p) => {
+                pipe = Some(p);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut pipe = pipe.ok_or_else(|| {
+        StubError::new(format!(
+            "Discord is not running or IPC pipe unavailable ({}).",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "pipe not found".to_string())
+        ))
+    })?;
+
+    ipc_send(&mut *pipe, 0, &json!({ "v": 1, "client_id": gid }))?;
+    let (_, hs) = ipc_recv(&mut *pipe)?;
+    if hs.get("evt").and_then(|v| v.as_str()) == Some("ERROR") {
+        let msg = hs
+            .pointer("/data/message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("handshake rejected");
+        return Err(StubError::new(format!("Discord RPC error: {msg}")));
+    }
+    let user = extract_discord_user(&hs);
+    Ok((pipe, user))
+}
+
+/// Probe Discord's local IPC READY handshake to identify the signed-in Discord user without changing Rich Presence.
+pub fn probe_discord_user(game_id: &str, connector: &dyn PipeConnector) -> Option<DiscordUser> {
+    let gid = game_id.trim();
+    if !is_valid_app_id(gid) {
+        return None;
+    }
+    connect_and_handshake(gid, connector).ok().and_then(|(_, user)| user)
+}
+
 pub struct DiscordRpc {
     connector: Box<dyn PipeConnector>,
     pipe: Option<Box<dyn PipeStream>>,
     pub game_id: Option<String>,
     pub game_name: Option<String>,
+    pub user: Option<DiscordUser>,
     started: Option<Instant>,
 }
 
@@ -65,6 +140,7 @@ impl DiscordRpc {
             pipe: None,
             game_id: None,
             game_name: None,
+            user: None,
             started: None,
         }
     }
@@ -84,36 +160,7 @@ impl DiscordRpc {
         }
         self.stop();
 
-        let mut pipe: Option<Box<dyn PipeStream>> = None;
-        let mut last_err = None;
-        for i in 0..10 {
-            let path = format!(r"\\.\pipe\discord-ipc-{i}");
-            match self.connector.open(&path) {
-                Ok(p) => {
-                    pipe = Some(p);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        let mut pipe = pipe.ok_or_else(|| {
-            StubError::new(format!(
-                "Discord is not running or IPC pipe unavailable ({}).",
-                last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "pipe not found".to_string())
-            ))
-        })?;
-
-        ipc_send(&mut *pipe, 0, &json!({ "v": 1, "client_id": gid }))?;
-        let (_, hs) = ipc_recv(&mut *pipe)?;
-        if hs.get("evt").and_then(|v| v.as_str()) == Some("ERROR") {
-            let msg = hs
-                .pointer("/data/message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("handshake rejected");
-            return Err(StubError::new(format!("Discord RPC error: {msg}")));
-        }
+        let (mut pipe, user) = connect_and_handshake(gid, &*self.connector)?;
 
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -144,6 +191,7 @@ impl DiscordRpc {
         self.pipe = Some(pipe);
         self.game_id = Some(gid.to_string());
         self.game_name = Some(game_name.to_string());
+        self.user = user;
         self.started = Some(Instant::now());
         Ok(())
     }
@@ -153,6 +201,7 @@ impl DiscordRpc {
         self.pipe = None;
         self.game_id = None;
         self.game_name = None;
+        self.user = None;
         self.started = None;
         was_active
     }

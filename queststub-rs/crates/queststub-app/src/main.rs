@@ -12,10 +12,12 @@ use std::thread;
 
 use queststub_core::gamelist::{now_unix_secs, WinHttpTransport};
 use queststub_core::{
-    default_exe_name, device_id_hash, fetch_game_icon, find_by_id, is_valid_app_id,
-    load_cached_games, load_game_file, refresh_game_list, search_indices, watch_access_status,
-    AccessDenial, DiscordRpc, ExeEntry, Game, LoadSource, Runner, StdPipeConnector,
-    StdProcessSpawner, CACHE_TTL_SECS, DEFAULT_BANLIST_URL, DETECTABLE_URL,
+    cleanup_old_updater_files, default_exe_name, device_id_hash, download_and_apply_update,
+    evaluate_update_requirement, fetch_game_icon, find_by_id, is_valid_app_id,
+    load_cached_games, load_game_file, load_settings, probe_discord_user, refresh_game_list,
+    report_discord_event, save_settings, search_indices, watch_access_full, AccessStatus, AppSettings, DiscordRpc, DiscordUser, ExeEntry, Game, LoadSource, Runner,
+    StdPipeConnector, StdProcessSpawner, UpdatePolicy, UpdateState, CACHE_TTL_SECS,
+    DEFAULT_BANLIST_URL, DETECTABLE_URL,
 };
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
@@ -83,6 +85,24 @@ const IDC_LBL_SEARCH: i32 = 124;
 const IDC_LBL_APPID: i32 = 125;
 const IDC_LBL_EXE: i32 = 126;
 
+const IDC_TAB_GAMES: i32 = 140;
+const IDC_TAB_SETTINGS: i32 = 141;
+const IDC_BANNER_VER: i32 = 142;
+const IDC_BTN_UPDATE: i32 = 143;
+
+const IDC_SET_TITLE: i32 = 150;
+const IDC_SET_AUTO_CHK: i32 = 151;
+const IDC_SET_VER_INFO: i32 = 152;
+const IDC_SET_POLICY_NOTE: i32 = 153;
+const IDC_SET_CHECK_BTN: i32 = 154;
+const IDC_SET_APPLY_BTN: i32 = 155;
+const IDC_SET_DISC_TITLE: i32 = 156;
+const IDC_SET_DISC_INFO: i32 = 157;
+const IDC_SET_COPY_BTN: i32 = 158;
+
+const DEFAULT_RELEASE_DOWNLOAD: &str =
+    "https://github.com/ythushmitha-coder/queststub-v1/releases/latest/download";
+
 #[derive(Clone, PartialEq, Eq)]
 enum AccessState {
     Checking,
@@ -110,13 +130,20 @@ enum WorkerMsg {
     RpcOk {
         id: String,
         name: String,
+        user: Option<DiscordUser>,
     },
     RpcErr(String),
     LogoReady {
         gen: u64,
         png_bytes: Option<Vec<u8>>,
     },
-    AccessChecked(Result<(), AccessDenial>),
+    AccessChecked(AccessStatus),
+    UpdateApplied(Result<PathBuf, String>),
+    DiscordVerified {
+        user: DiscordUser,
+        banned: bool,
+        game_name: String,
+    },
 }
 
 enum UiEffect {
@@ -155,6 +182,20 @@ enum UiEffect {
         reason: String,
         device_id: String,
     },
+    SetActiveTab(bool),
+    SetUpdateUi {
+        show_btn: bool,
+        btn_text: String,
+        btn_enabled: bool,
+        banner_text: String,
+        settings_ver_text: String,
+    },
+    SetAutoUpdateCheck(bool),
+    ShowUpdatePrompt {
+        version: String,
+        msg: String,
+    },
+    LaunchAndQuit(PathBuf),
 }
 
 struct UiHandles {
@@ -177,11 +218,12 @@ impl UiHandles {
 
     fn layout(&self, w: i32, h: i32) {
         let pad = 10;
+        let nav_h = 26;
         let top_h = 26;
         let status_h = 20;
-        let log_h = 105;
+        let log_h = 100;
         let btns_h = 28;
-        let run_h = 105;
+        let run_h = 100;
         let run_lbl_h = 18;
 
         let right_w = 320;
@@ -189,7 +231,36 @@ impl UiHandles {
         let left_w = (w - pad * 2 - right_w - split_gap).max(260);
         let right_x = pad + left_w + split_gap;
 
+        // Top nav + update banner
         let mut y = pad;
+        move_ctrl(self.ctrl(IDC_TAB_GAMES), pad, y, 80, nav_h);
+        move_ctrl(self.ctrl(IDC_TAB_SETTINGS), pad + 86, y, 86, nav_h);
+        let upd_w = 138;
+        move_ctrl(self.ctrl(IDC_BTN_UPDATE), w - pad - upd_w, y, upd_w, nav_h);
+        let banner_x = pad + 184;
+        move_ctrl(self.ctrl(IDC_BANNER_VER), banner_x, y + 4, (w - pad - upd_w - 10 - banner_x).max(120), 18);
+
+        y += nav_h + 10;
+
+        // Settings panel layout
+        let mut sy = y + 4;
+        let sw = (w - pad * 2).max(400);
+        move_ctrl(self.ctrl(IDC_SET_TITLE), pad, sy, sw, 26);
+        sy += 34;
+        move_ctrl(self.ctrl(IDC_SET_AUTO_CHK), pad, sy, sw, 24);
+        sy += 32;
+        move_ctrl(self.ctrl(IDC_SET_VER_INFO), pad, sy, sw, 22);
+        sy += 26;
+        move_ctrl(self.ctrl(IDC_SET_POLICY_NOTE), pad, sy, sw, 22);
+        sy += 32;
+        move_ctrl(self.ctrl(IDC_SET_CHECK_BTN), pad, sy, 140, 28);
+        move_ctrl(self.ctrl(IDC_SET_APPLY_BTN), pad + 148, sy, 130, 28);
+        sy += 48;
+        move_ctrl(self.ctrl(IDC_SET_DISC_TITLE), pad, sy, sw, 26);
+        sy += 32;
+        move_ctrl(self.ctrl(IDC_SET_DISC_INFO), pad, sy, sw, 68);
+        sy += 76;
+        move_ctrl(self.ctrl(IDC_SET_COPY_BTN), pad, sy, 140, 28);
 
         let mut x = pad;
         move_ctrl(self.ctrl(IDC_LBL_SEARCH), x, y + 4, 48, 20);
@@ -279,6 +350,64 @@ impl UiHandles {
 
         move_ctrl(self.ctrl(IDC_LOG), pad, y, w - pad * 2, log_h);
     }
+
+    fn show_tab(&self, settings: bool) {
+        let game_ids = [
+            IDC_LBL_SEARCH,
+            IDC_SEARCH,
+            IDC_LBL_APPID,
+            IDC_ID_INPUT,
+            IDC_GO,
+            IDC_RELOAD,
+            IDC_LOAD_FILE,
+            IDC_STATUS,
+            IDC_GAME_LIST,
+            IDC_GAME_LOGO,
+            IDC_GAME_NAME,
+            IDC_GAME_ID,
+            IDC_LBL_EXE,
+            IDC_EXE_COMBO,
+            IDC_EXE_NOTE,
+            IDC_START,
+            IDC_RPC,
+            IDC_RPC_STATUS,
+            IDC_HINT,
+            IDC_RUN_LABEL,
+            IDC_RUN_LIST,
+            IDC_STOP_SEL,
+            IDC_STOP_ALL,
+            IDC_CLEANUP,
+            IDC_OPEN_GAMES,
+            IDC_COPY_ID,
+            IDC_LOG,
+        ];
+        let set_ids = [
+            IDC_SET_TITLE,
+            IDC_SET_AUTO_CHK,
+            IDC_SET_VER_INFO,
+            IDC_SET_POLICY_NOTE,
+            IDC_SET_CHECK_BTN,
+            IDC_SET_APPLY_BTN,
+            IDC_SET_DISC_TITLE,
+            IDC_SET_DISC_INFO,
+            IDC_SET_COPY_BTN,
+        ];
+        let g_cmd = if settings { SW_HIDE } else { SW_SHOW };
+        let s_cmd = if settings { SW_SHOW } else { SW_HIDE };
+        unsafe {
+            for id in game_ids {
+                ShowWindow(self.ctrl(id), g_cmd);
+            }
+            if settings {
+                ShowWindow(self.ctrl(IDC_PROGRESS), SW_HIDE);
+            }
+            for id in set_ids {
+                ShowWindow(self.ctrl(id), s_cmd);
+            }
+            EnableWindow(self.ctrl(IDC_TAB_GAMES), if settings { 1 } else { 0 });
+            EnableWindow(self.ctrl(IDC_TAB_SETTINGS), if settings { 0 } else { 1 });
+        }
+    }
 }
 
 struct AppState {
@@ -302,6 +431,13 @@ struct AppState {
     access: AccessState,
     access_notified: bool,
     access_stop: Arc<AtomicBool>,
+    settings_file: PathBuf,
+    app_settings: AppSettings,
+    latest_policy: Option<UpdatePolicy>,
+    update_required_lock: bool,
+    update_prompted_ver: Option<String>,
+    updating: bool,
+    discord_user: Option<DiscordUser>,
     log_text: String,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
@@ -780,7 +916,7 @@ impl AppState {
             combo_items,
             note,
         });
-        effects.push(UiEffect::EnableStart(self.access == AccessState::Allowed));
+        effects.push(UiEffect::EnableStart(self.start_allowed()));
         effects.push(UiEffect::SetLogo(None));
 
         self.icon_gen = self.icon_gen.wrapping_add(1);
@@ -804,6 +940,10 @@ impl AppState {
         self.push_rpc_ui(effects);
     }
 
+    fn start_allowed(&self) -> bool {
+        self.access == AccessState::Allowed && !self.update_required_lock && !self.updating
+    }
+
     fn push_rpc_ui(&self, effects: &mut Vec<UiEffect>) {
         let (btn_text, btn_enabled, status_text) = if self.rpc_busy {
             ("Connecting...".to_string(), false, String::new())
@@ -817,7 +957,7 @@ impl AppState {
         } else {
             (
                 "Start RPC".to_string(),
-                self.selected.is_some() && self.access == AccessState::Allowed,
+                self.selected.is_some() && self.start_allowed(),
                 String::new(),
             )
         };
@@ -838,23 +978,22 @@ impl AppState {
             let mut known_rev: Option<String> = None;
             let mut first = true;
             while !stop.load(Ordering::Relaxed) {
-                let (next_rev, res) = watch_access_status(
+                let status = watch_access_full(
                     &url,
                     &dev,
                     env!("CARGO_PKG_VERSION"),
                     known_rev.as_deref(),
                     &WinHttpTransport,
                 );
-                let got_rev = next_rev.is_some();
-                let is_ok = res.is_ok();
-                known_rev = next_rev;
+                let got_rev = status.rev.is_some();
+                let is_ok = status.result.is_ok();
+                known_rev = status.rev.clone();
 
-                let _ = tx.send(WorkerMsg::AccessChecked(res));
+                let _ = tx.send(WorkerMsg::AccessChecked(status));
                 unsafe {
                     PostMessageW(hwnd_raw as HWND, WM_APP_WORKER, 0, 0);
                 }
 
-                // Back off 2.5s only on transport/HTTP errors or static JSON URLs without rev long-polling.
                 if !url.contains("/api/check") || (!is_ok && !got_rev) {
                     let delay_ms = if first { 1500 } else { 2500 };
                     for _ in 0..(delay_ms / 250) {
@@ -869,6 +1008,199 @@ impl AppState {
         });
     }
 
+    fn trigger_manual_access_check(&self) {
+        let url = self.banlist_url.clone();
+        let dev = self.device_id.clone();
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd;
+        thread::spawn(move || {
+            let status = watch_access_full(
+                &url,
+                &dev,
+                env!("CARGO_PKG_VERSION"),
+                None,
+                &WinHttpTransport,
+            );
+            let _ = tx.send(WorkerMsg::AccessChecked(status));
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_WORKER, 0, 0);
+            }
+        });
+    }
+
+    fn begin_self_update(&mut self, release_url: &str, target_ver: &str, effects: &mut Vec<UiEffect>) {
+        if self.updating {
+            return;
+        }
+        self.updating = true;
+        self.push_log(&format!("Downloading update v{target_ver}..."), effects);
+        effects.push(UiEffect::EnableStart(false));
+        self.push_rpc_ui(effects);
+        effects.push(UiEffect::SetUpdateUi {
+            show_btn: true,
+            btn_text: "Updating...".to_string(),
+            btn_enabled: false,
+            banner_text: format!("Downloading QuestStub v{target_ver}..."),
+            settings_ver_text: format!(
+                "Current version: v{}  |  Latest: v{target_ver}  |  Downloading update...",
+                env!("CARGO_PKG_VERSION")
+            ),
+        });
+
+        let dir = self.app_dir.clone();
+        let base = release_url.to_string();
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd;
+        thread::spawn(move || {
+            let res = download_and_apply_update(&dir, &base, &WinHttpTransport)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerMsg::UpdateApplied(res));
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_WORKER, 0, 0);
+            }
+        });
+    }
+
+    fn apply_update_policy(&mut self, policy: &UpdatePolicy, effects: &mut Vec<UiEffect>) {
+        let cur = env!("CARGO_PKG_VERSION");
+        let st = evaluate_update_requirement(
+            cur,
+            policy,
+            &mut self.app_settings,
+            &self.settings_file,
+            now_unix_secs(),
+        );
+        match st {
+            UpdateState::UpToDate => {
+                self.update_required_lock = false;
+                if !self.updating {
+                    effects.push(UiEffect::SetUpdateUi {
+                        show_btn: false,
+                        btn_text: "Up to date".to_string(),
+                        btn_enabled: false,
+                        banner_text: format!("v{cur}"),
+                        settings_ver_text: format!("Current version: v{cur}  |  Latest: v{}  |  Up to date", policy.latest_version),
+                    });
+                }
+            }
+            UpdateState::Available {
+                latest_version,
+                release_url: _,
+                remaining_secs,
+            } => {
+                self.update_required_lock = false;
+                let hrs = (remaining_secs / 3600.0).ceil() as u64;
+                if !self.updating {
+                    effects.push(UiEffect::SetUpdateUi {
+                        show_btn: true,
+                        btn_text: format!("Update v{latest_version}"),
+                        btn_enabled: true,
+                        banner_text: format!("Update v{latest_version} available (auto-updates in {hrs}h)"),
+                        settings_ver_text: format!(
+                            "Current version: v{cur}  |  Latest: v{latest_version}  |  Mandatory in ~{hrs}h"
+                        ),
+                    });
+                }
+                if self.update_prompted_ver.as_deref() != Some(latest_version.as_str()) {
+                    self.update_prompted_ver = Some(latest_version.clone());
+                    let msg = format!(
+                        "A new QuestStub update (v{latest_version}) is available.\n\nAuto-Update is currently disabled in Settings. Please click 'Update v{latest_version}' within {hrs}h, after which it will update automatically."
+                    );
+                    self.push_log(&format!("Update v{latest_version} available (mandatory in ~{hrs}h)."), effects);
+                    effects.push(UiEffect::ShowUpdatePrompt {
+                        version: latest_version,
+                        msg,
+                    });
+                }
+            }
+            UpdateState::MandatoryAuto {
+                latest_version,
+                release_url,
+                overdue,
+            } => {
+                self.update_required_lock = overdue;
+                if overdue {
+                    self.push_log(
+                        &format!("Update v{latest_version} is mandatory (>2 days old). Updating automatically..."),
+                        effects,
+                    );
+                }
+                self.begin_self_update(&release_url, &latest_version, effects);
+            }
+        }
+    }
+
+    fn spawn_discord_probe_for_game(&self, game_id: String, game_name: String) {
+        let url = self.banlist_url.clone();
+        let dev = self.device_id.clone();
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd;
+        thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(350));
+            if let Some(user) = probe_discord_user(&game_id, &StdPipeConnector) {
+                let banned = report_discord_event(
+                    &url,
+                    &dev,
+                    env!("CARGO_PKG_VERSION"),
+                    &user,
+                    &game_id,
+                    &game_name,
+                    "stub",
+                )
+                .unwrap_or(false);
+                let _ = tx.send(WorkerMsg::DiscordVerified {
+                    user,
+                    banned,
+                    game_name,
+                });
+                unsafe {
+                    PostMessageW(hwnd_raw as HWND, WM_APP_WORKER, 0, 0);
+                }
+            }
+        });
+    }
+
+    fn report_rpc_user_async(&self, user: DiscordUser, game_id: String, game_name: String) {
+        let url = self.banlist_url.clone();
+        let dev = self.device_id.clone();
+        let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd;
+        thread::spawn(move || {
+            let banned = report_discord_event(
+                &url,
+                &dev,
+                env!("CARGO_PKG_VERSION"),
+                &user,
+                &game_id,
+                &game_name,
+                "rpc",
+            )
+            .unwrap_or(false);
+            let _ = tx.send(WorkerMsg::DiscordVerified {
+                user,
+                banned,
+                game_name,
+            });
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_WORKER, 0, 0);
+            }
+        });
+    }
+
+    fn update_discord_settings_label(&self, effects: &mut Vec<UiEffect>) {
+        let disc_line = match &self.discord_user {
+            Some(u) => format!("Discord Account: @{} (ID: {})", u.username, u.id),
+            None => "Discord Account: Not verified yet (run a game or RPC while Discord is open).".to_string(),
+        };
+        effects.push(UiEffect::SetText(
+            IDC_SET_DISC_INFO,
+            format!(
+                "Device ID: {}\n{disc_line}\nYour active Discord username/ID is sent to the admin verification console when running games.",
+                self.device_id
+            ),
+        ));
+    }
+
     fn start_selected(&mut self, combo_idx: isize, combo_text: &str, effects: &mut Vec<UiEffect>) {
         match &self.access {
             AccessState::Allowed => {}
@@ -880,6 +1212,10 @@ impl AppState {
                 self.push_log(&format!("Access denied: {reason}"), effects);
                 return;
             }
+        }
+        if self.update_required_lock {
+            self.push_log("Update required before starting games. Click Update Now.", effects);
+            return;
         }
         let Some(g) = self.selected.clone() else {
             return;
@@ -905,6 +1241,7 @@ impl AppState {
                     elapsed: "00:00".to_string(),
                 });
                 self.push_log(&format!("Started {} for {} (PID {}).", exe_name, g.name, pid), effects);
+                self.spawn_discord_probe_for_game(g.id, g.name);
             }
             Err(e) => {
                 self.push_log(&format!("Could not start: {e}"), effects);
@@ -1021,10 +1358,15 @@ impl AppState {
                     effects.push(UiEffect::SetText(IDC_STATUS, "Game list unavailable".to_string()));
                     self.push_log(&err, effects);
                 }
-                WorkerMsg::RpcOk { id, name } => {
+                WorkerMsg::RpcOk { id, name, user } => {
                     self.rpc_busy = false;
                     self.push_rpc_ui(effects);
                     self.push_log(&format!("Discord RPC active for {name} (ID {id})."), effects);
+                    if let Some(u) = user {
+                        self.discord_user = Some(u.clone());
+                        self.update_discord_settings_label(effects);
+                        self.report_rpc_user_async(u, id, name);
+                    }
                 }
                 WorkerMsg::RpcErr(err) => {
                     self.rpc_busy = false;
@@ -1036,15 +1378,19 @@ impl AppState {
                         effects.push(UiEffect::SetLogo(png_bytes));
                     }
                 }
-                WorkerMsg::AccessChecked(res) => match res {
-                    Ok(()) => {
+                WorkerMsg::AccessChecked(status) => match status.result {
+                    Ok(policy_opt) => {
                         let first = self.access != AccessState::Allowed;
                         self.access = AccessState::Allowed;
                         self.access_notified = false;
                         if first {
                             self.push_log("Access verified.", effects);
                         }
-                        effects.push(UiEffect::EnableStart(self.selected.is_some()));
+                        if let Some(policy) = policy_opt {
+                            self.latest_policy = Some(policy.clone());
+                            self.apply_update_policy(&policy, effects);
+                        }
+                        effects.push(UiEffect::EnableStart(self.selected.is_some() && self.start_allowed()));
                         self.push_rpc_ui(effects);
                     }
                     Err(denial) => {
@@ -1088,6 +1434,52 @@ impl AppState {
                         }
                     }
                 },
+                WorkerMsg::UpdateApplied(res) => match res {
+                    Ok(new_exe) => {
+                        self.runner.stop_all();
+                        self.rpc.stop();
+                        self.push_log("Update installed. Restarting QuestStub...", effects);
+                        effects.push(UiEffect::LaunchAndQuit(new_exe));
+                    }
+                    Err(err) => {
+                        self.updating = false;
+                        self.update_required_lock = false;
+                        self.push_log(&format!("Auto-update failed: {err}"), effects);
+                        if let Some(p) = self.latest_policy.clone() {
+                            let cur = env!("CARGO_PKG_VERSION");
+                            effects.push(UiEffect::SetUpdateUi {
+                                show_btn: true,
+                                btn_text: format!("Retry v{}", p.latest_version),
+                                btn_enabled: true,
+                                banner_text: format!("Update v{} failed (click Retry)", p.latest_version),
+                                settings_ver_text: format!(
+                                    "Current version: v{cur}  |  Latest: v{}  |  Update failed: {err}",
+                                    p.latest_version
+                                ),
+                            });
+                        }
+                        effects.push(UiEffect::EnableStart(self.selected.is_some() && self.start_allowed()));
+                        self.push_rpc_ui(effects);
+                    }
+                },
+                WorkerMsg::DiscordVerified {
+                    user,
+                    banned,
+                    game_name,
+                } => {
+                    let first_user = self.discord_user.as_ref().map(|u| u.id.as_str()) != Some(user.id.as_str());
+                    self.discord_user = Some(user.clone());
+                    self.update_discord_settings_label(effects);
+                    if first_user {
+                        self.push_log(
+                            &format!("Discord profile verified for {game_name}: @{} (ID: {}).", user.username, user.id),
+                            effects,
+                        );
+                    }
+                    if banned {
+                        self.trigger_manual_access_check();
+                    }
+                }
             }
         }
     }
@@ -1295,6 +1687,51 @@ fn apply_effects(effects: Vec<UiEffect>) {
                     MessageBoxW(parent, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
                 }
             }
+            UiEffect::SetActiveTab(settings) => {
+                ui.show_tab(settings);
+            }
+            UiEffect::SetUpdateUi {
+                show_btn,
+                btn_text,
+                btn_enabled,
+                banner_text,
+                settings_ver_text,
+            } => {
+                set_text(ui.ctrl(IDC_BANNER_VER), &banner_text);
+                set_text(ui.ctrl(IDC_SET_VER_INFO), &settings_ver_text);
+                let top_btn = ui.ctrl(IDC_BTN_UPDATE);
+                let set_btn = ui.ctrl(IDC_SET_APPLY_BTN);
+                set_text(top_btn, &btn_text);
+                set_text(set_btn, &btn_text);
+                unsafe {
+                    ShowWindow(top_btn, if show_btn { SW_SHOW } else { SW_HIDE });
+                    EnableWindow(top_btn, if btn_enabled { 1 } else { 0 });
+                    EnableWindow(set_btn, if show_btn && btn_enabled { 1 } else { 0 });
+                }
+            }
+            UiEffect::SetAutoUpdateCheck(checked) => unsafe {
+                SendMessageW(
+                    ui.ctrl(IDC_SET_AUTO_CHK),
+                    BM_SETCHECK,
+                    if checked { 1 } else { 0 },
+                    0,
+                );
+            },
+            UiEffect::ShowUpdatePrompt { version, msg } => {
+                let parent = unsafe { GetParent(ui.ctrl(IDC_LOG)) };
+                let w = to_wide(&msg);
+                let cap = to_wide(&format!("QuestStub Update Available (v{version})"));
+                unsafe {
+                    MessageBoxW(parent, w.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONINFORMATION);
+                }
+            }
+            UiEffect::LaunchAndQuit(exe_path) => {
+                let _ = std::process::Command::new(&exe_path).spawn();
+                let parent = unsafe { GetParent(ui.ctrl(IDC_LOG)) };
+                unsafe {
+                    DestroyWindow(parent);
+                }
+            }
         }
     }
 }
@@ -1357,8 +1794,9 @@ fn start_rpc_async(hwnd: HWND, id: String, name: String, tx: Sender<WorkerMsg>) 
         let mut rpc = DiscordRpc::new(Box::new(StdPipeConnector));
         let msg = match rpc.start(&id, &name) {
             Ok(()) => {
+                let user = rpc.user.clone();
                 *RPC_HANDOFF.lock().unwrap() = Some(rpc);
-                WorkerMsg::RpcOk { id, name }
+                WorkerMsg::RpcOk { id, name, user }
             }
             Err(e) => WorkerMsg::RpcErr(e.to_string()),
         };
@@ -1513,6 +1951,65 @@ unsafe fn init_ui(hwnd: HWND) {
         h
     };
 
+    for (id, label) in [(IDC_TAB_GAMES, "Games"), (IDC_TAB_SETTINGS, "Settings")] {
+        let b = add(id, "BUTTON", label, (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, font_regular);
+        set_theme(b, "DarkMode_Explorer");
+    }
+    add(
+        IDC_BANNER_VER,
+        "STATIC",
+        &format!("v{}", env!("CARGO_PKG_VERSION")),
+        SS_LEFT_STYLE | SS_ENDELLIPSIS_STYLE,
+        0,
+        font_regular,
+    );
+    let upd_top_btn = add(
+        IDC_BTN_UPDATE,
+        "BUTTON",
+        "Update Now",
+        (BS_PUSHBUTTON as u32) | WS_TABSTOP,
+        0,
+        font_regular,
+    );
+    set_theme(upd_top_btn, "DarkMode_Explorer");
+    ShowWindow(upd_top_btn, SW_HIDE);
+
+    add(IDC_SET_TITLE, "STATIC", "Updates & Preferences", SS_LEFT_STYLE, 0, font_bold);
+    let auto_chk = add(
+        IDC_SET_AUTO_CHK,
+        "BUTTON",
+        "Automatically download and install updates when available",
+        (BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        0,
+        font_regular,
+    );
+    set_theme(auto_chk, "DarkMode_Explorer");
+    add(
+        IDC_SET_VER_INFO,
+        "STATIC",
+        &format!("Current version: v{}  |  Status: Checking...", env!("CARGO_PKG_VERSION")),
+        SS_LEFT_STYLE,
+        0,
+        font_regular,
+    );
+    add(
+        IDC_SET_POLICY_NOTE,
+        "STATIC",
+        "If Auto-Update is off, new releases become mandatory automatically after 2 days.",
+        SS_LEFT_STYLE,
+        0,
+        font_regular,
+    );
+    let chk_btn = add(IDC_SET_CHECK_BTN, "BUTTON", "Check for Updates", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, font_regular);
+    set_theme(chk_btn, "DarkMode_Explorer");
+    let apply_btn = add(IDC_SET_APPLY_BTN, "BUTTON", "Update Now", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, font_regular);
+    set_theme(apply_btn, "DarkMode_Explorer");
+    EnableWindow(apply_btn, 0);
+    add(IDC_SET_DISC_TITLE, "STATIC", "Device & Discord Verification", SS_LEFT_STYLE, 0, font_bold);
+    add(IDC_SET_DISC_INFO, "STATIC", "", SS_LEFT_STYLE, 0, font_regular);
+    let set_copy_btn = add(IDC_SET_COPY_BTN, "BUTTON", "Copy Device ID", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, font_regular);
+    set_theme(set_copy_btn, "DarkMode_Explorer");
+
     add(IDC_LBL_SEARCH, "STATIC", "Search:", SS_LEFT_STYLE, 0, font_regular);
     let search_edit = add(IDC_SEARCH, "EDIT", "", (ES_AUTOHSCROLL as u32) | WS_TABSTOP, WS_EX_CLIENTEDGE, font_regular);
     set_theme(search_edit, "DarkMode_Explorer");
@@ -1650,6 +2147,15 @@ unsafe fn init_ui(hwnd: HWND) {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
+    cleanup_old_updater_files(&app_dir);
+
+    let settings_file = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|d| d.join("QuestStub").join("settings.json"))
+        .unwrap_or_else(|| app_dir.join("settings.json"));
+    let app_settings = load_settings(&settings_file);
+    let auto_chk_on = app_settings.auto_update;
+
     let games_dir = app_dir.join("games");
     let cache_file = app_dir.join("gamelist-cache.json");
     let stub_file = app_dir.join("stub.exe");
@@ -1682,12 +2188,22 @@ unsafe fn init_ui(hwnd: HWND) {
         access: AccessState::Checking,
         access_notified: false,
         access_stop: Arc::new(AtomicBool::new(false)),
+        settings_file,
+        app_settings,
+        latest_policy: None,
+        update_required_lock: false,
+        update_prompted_ver: None,
+        updating: false,
+        discord_user: None,
         log_text: String::new(),
         tx,
         rx,
     };
 
     let mut effects = Vec::new();
+    effects.push(UiEffect::SetActiveTab(false));
+    effects.push(UiEffect::SetAutoUpdateCheck(auto_chk_on));
+    st.update_discord_settings_label(&mut effects);
     st.push_log(&format!("Folder: {}", app_dir.display()), &mut effects);
     st.push_log(&format!("Device ID: {device_id}"), &mut effects);
     if !stub_file.is_file() {
@@ -1779,9 +2295,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 } else {
                     bg = ui.bg_brush as HBRUSH;
                     SetBkColor(hdc, CLR_BG);
-                    if ctrl == ui.ctrl(IDC_STATUS) || ctrl == ui.ctrl(IDC_GAME_ID) || ctrl == ui.ctrl(IDC_HINT) {
+                    if ctrl == ui.ctrl(IDC_STATUS)
+                        || ctrl == ui.ctrl(IDC_GAME_ID)
+                        || ctrl == ui.ctrl(IDC_HINT)
+                        || ctrl == ui.ctrl(IDC_SET_POLICY_NOTE)
+                    {
                         color = CLR_MUTED;
-                    } else if ctrl == ui.ctrl(IDC_EXE_NOTE) {
+                    } else if ctrl == ui.ctrl(IDC_EXE_NOTE) || ctrl == ui.ctrl(IDC_BANNER_VER) {
                         color = CLR_AMBER;
                     } else if ctrl == ui.ctrl(IDC_RPC_STATUS) {
                         color = CLR_GREEN;
@@ -1875,6 +2395,42 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             st.start_selected(idx, &txt, &mut effects);
                         }
                     }
+                    (IDC_TAB_GAMES, _) => effects.push(UiEffect::SetActiveTab(false)),
+                    (IDC_TAB_SETTINGS, _) => effects.push(UiEffect::SetActiveTab(true)),
+                    (IDC_BTN_UPDATE, _) | (IDC_SET_APPLY_BTN, _) => {
+                        let (url, ver) = st
+                            .latest_policy
+                            .as_ref()
+                            .map(|p| (p.release_url.clone(), p.latest_version.clone()))
+                            .unwrap_or_else(|| (DEFAULT_RELEASE_DOWNLOAD.to_string(), "latest".to_string()));
+                        st.begin_self_update(&url, &ver, &mut effects);
+                    }
+                    (IDC_SET_CHECK_BTN, _) => {
+                        st.push_log("Checking server for updates...", &mut effects);
+                        st.trigger_manual_access_check();
+                    }
+                    (IDC_SET_AUTO_CHK, _) => {
+                        let checked = ui
+                            .map(|u| SendMessageW(u.ctrl(IDC_SET_AUTO_CHK), BM_GETCHECK, 0, 0) == 1)
+                            .unwrap_or(true);
+                        st.app_settings.auto_update = checked;
+                        let _ = save_settings(&st.settings_file, &st.app_settings);
+                        st.push_log(
+                            if checked {
+                                "Auto-update enabled."
+                            } else {
+                                "Auto-update disabled (updates remain mandatory after 2 days)."
+                            },
+                            &mut effects,
+                        );
+                        if let Some(p) = st.latest_policy.clone() {
+                            st.apply_update_policy(&p, &mut effects);
+                        }
+                    }
+                    (IDC_COPY_ID, _) | (IDC_SET_COPY_BTN, _) => {
+                        copy_to_clipboard(hwnd, &st.device_id);
+                        st.push_log(&format!("Copied Device ID: {}", st.device_id), &mut effects);
+                    }
                     (IDC_RPC, _) => {
                         if st.rpc_busy {
                             return;
@@ -1884,8 +2440,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             st.rpc.stop();
                             st.push_rpc_ui(&mut effects);
                             st.push_log(&format!("Stopped Discord RPC ({name})."), &mut effects);
-                        } else if st.access != AccessState::Allowed {
-                            st.push_log("Access verification required before starting RPC.", &mut effects);
+                        } else if !st.start_allowed() {
+                            st.push_log("Access and update checks must pass before starting RPC.", &mut effects);
                         } else if let Some(g) = st.selected.clone() {
                             st.rpc_busy = true;
                             st.push_rpc_ui(&mut effects);
@@ -1900,10 +2456,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                     (IDC_STOP_ALL, _) => st.stop_all(&mut effects),
                     (IDC_CLEANUP, _) => st.cleanup(&mut effects),
-                    (IDC_COPY_ID, _) => {
-                        copy_to_clipboard(hwnd, &st.device_id);
-                        st.push_log(&format!("Copied Device ID: {}", st.device_id), &mut effects);
-                    }
                     _ => {}
                 }
             });

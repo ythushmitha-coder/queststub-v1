@@ -24,11 +24,33 @@ pub struct Banlist {
     #[serde(default)]
     pub min_version: Option<String>,
     #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub latest_released_at: Option<String>,
+    #[serde(default)]
+    pub force_update_after_days: Option<f64>,
+    #[serde(default)]
+    pub release_url: Option<String>,
+    #[serde(default)]
     pub banned_ids: Vec<BannedEntry>,
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
     pub rev: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdatePolicy {
+    pub latest_version: String,
+    pub latest_released_at: Option<String>,
+    pub force_after_days: f64,
+    pub release_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccessStatus {
+    pub rev: Option<String>,
+    pub result: Result<Option<UpdatePolicy>, AccessDenial>,
 }
 
 /// Read Windows MachineGuid from HKLM\SOFTWARE\Microsoft\Cryptography and return a one-way SHA-256 hash.
@@ -95,7 +117,7 @@ pub fn device_id_hash() -> String {
     sha256_hex(format!("queststub-device:{user}").as_bytes())
 }
 
-fn parse_semver(v: &str) -> (u64, u64, u64) {
+pub(crate) fn parse_semver(v: &str) -> (u64, u64, u64) {
     let mut parts = v.trim().trim_start_matches('v').split('.');
     let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -199,14 +221,43 @@ fn build_access_url(
     )
 }
 
-/// Run a single fail-closed access check or long-poll watch step, preserving whether denial is a server ban.
-pub fn watch_access_status(
+fn extract_update_policy(list: &Banlist) -> Option<UpdatePolicy> {
+    let latest = list
+        .latest_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let released_at = list
+        .latest_released_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let force_after_days = list.force_update_after_days.unwrap_or(2.0).max(0.0);
+    let release_url = list
+        .release_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://github.com/ythushmitha-coder/queststub-v1/releases/latest/download")
+        .to_string();
+    Some(UpdatePolicy {
+        latest_version: latest,
+        latest_released_at: released_at,
+        force_after_days,
+        release_url,
+    })
+}
+
+/// Run a single fail-closed access check or long-poll watch step, including update policy metadata.
+pub fn watch_access_full(
     banlist_url: &str,
     device_id: &str,
     app_version: &str,
     known_rev: Option<&str>,
     transport: &dyn HttpTransport,
-) -> (Option<String>, Result<(), AccessDenial>) {
+) -> AccessStatus {
     let (url, read_timeout_ms) = build_access_url(banlist_url, device_id, app_version, known_rev);
     let fallback_rev = known_rev.map(str::to_string);
     let resp = match transport.get(&HttpRequest {
@@ -218,54 +269,71 @@ pub fn watch_access_status(
     }) {
         Ok(r) => r,
         Err(e) => {
-            return (
-                fallback_rev,
-                Err(AccessDenial {
+            return AccessStatus {
+                rev: fallback_rev,
+                result: Err(AccessDenial {
                     reason: format!("Access check failed (internet connection required): {e}"),
                     is_banned: false,
                 }),
-            );
+            };
         }
     };
 
     if resp.status != 200 {
-        return (
-            fallback_rev,
-            Err(AccessDenial {
+        return AccessStatus {
+            rev: fallback_rev,
+            result: Err(AccessDenial {
                 reason: format!("Access check failed (server returned HTTP {}).", resp.status),
                 is_banned: false,
             }),
-        );
+        };
     }
 
     let decoded = match crate::gamelist::decompress_if_gzip(&resp.body, resp.content_encoding.as_deref()) {
         Ok(d) => d,
         Err(e) => {
-            return (
-                fallback_rev,
-                Err(AccessDenial {
+            return AccessStatus {
+                rev: fallback_rev,
+                result: Err(AccessDenial {
                     reason: e.to_string(),
                     is_banned: false,
                 }),
-            );
+            };
         }
     };
 
     let list: Banlist = match serde_json::from_slice(&decoded) {
         Ok(l) => l,
         Err(_) => {
-            return (
-                fallback_rev,
-                Err(AccessDenial {
+            return AccessStatus {
+                rev: fallback_rev,
+                result: Err(AccessDenial {
                     reason: "Access verification failed (invalid banlist format).".to_string(),
                     is_banned: false,
                 }),
-            );
+            };
         }
     };
 
     let next_rev = list.rev.clone().or(fallback_rev);
-    (next_rev, check_banlist_struct(&list, device_id, app_version))
+    let res = check_banlist_struct(&list, device_id, app_version)
+        .map(|()| extract_update_policy(&list));
+    AccessStatus {
+        rev: next_rev,
+        result: res,
+    }
+}
+
+/// Run a single fail-closed access check or long-poll watch step, preserving whether denial is a server ban.
+pub fn watch_access_status(
+    banlist_url: &str,
+    device_id: &str,
+    app_version: &str,
+    known_rev: Option<&str>,
+    transport: &dyn HttpTransport,
+) -> (Option<String>, Result<(), AccessDenial>) {
+    let st = watch_access_full(banlist_url, device_id, app_version, known_rev, transport);
+    (st.rev, st.result.map(|_| ()))
 }
 
 /// Run a single fail-closed access check or long-poll watch step.
@@ -277,8 +345,43 @@ pub fn watch_access_step(
     known_rev: Option<&str>,
     transport: &dyn HttpTransport,
 ) -> (Option<String>, Result<(), StubError>) {
-    let (rev, res) = watch_access_status(banlist_url, device_id, app_version, known_rev, transport);
-    (rev, res.map_err(|d| StubError::new(d.reason)))
+    let st = watch_access_full(banlist_url, device_id, app_version, known_rev, transport);
+    (st.rev, st.result.map(|_| ()).map_err(|d| StubError::new(d.reason)))
+}
+
+/// Report a verified Discord RPC profile and active game run to the admin verification endpoint.
+/// Returns `Ok(true)` if the server reports the device is banned.
+pub fn report_discord_event(
+    banlist_url: &str,
+    device_id: &str,
+    app_version: &str,
+    user: &crate::rpc::DiscordUser,
+    game_id: &str,
+    game_name: &str,
+    source: &str,
+) -> Result<bool, StubError> {
+    if !banlist_url.contains("/api/check") {
+        return Ok(false);
+    }
+    let url = banlist_url
+        .split('?')
+        .next()
+        .unwrap_or(banlist_url)
+        .replacen("/api/check", "/api/discord-report", 1);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "device_id": device_id,
+        "version": app_version,
+        "discord_id": user.id,
+        "discord_username": user.username,
+        "discord_global_name": user.global_name,
+        "game_id": game_id,
+        "game_name": game_name,
+        "source": source,
+    }))
+    .map_err(|e| StubError::new(e.to_string()))?;
+
+    let resp = crate::gamelist::winhttp_post_json(&url, &body)?;
+    Ok(resp.status == 403)
 }
 
 /// Fail-closed remote access check. Rejects if unreachable, invalid JSON, or banned.
