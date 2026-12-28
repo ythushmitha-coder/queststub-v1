@@ -270,4 +270,103 @@ impl Runner {
         }
         (removed, errors)
     }
+
+    /// Terminate tracked + any orphaned stub processes running under `games_dir`, then remove all game folders inside `games_dir`.
+    pub fn purge_on_ban(&mut self) -> (usize, Vec<String>, Vec<String>) {
+        let stopped = self.stop_all();
+        let killed_stray = terminate_processes_under(&self.games_dir);
+        if killed_stray > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        let (mut removed, mut errors) = self.cleanup();
+        if !errors.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let (r2, e2) = self.cleanup();
+            removed.extend(r2);
+            errors = e2;
+        }
+        (stopped + killed_stray, removed, errors)
+    }
+}
+
+fn normalize_win_path(p: &Path) -> String {
+    let raw = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = raw.to_string_lossy().to_ascii_lowercase();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped.trim_end_matches(['\\', '/']).to_string()
+}
+
+#[cfg(windows)]
+pub fn terminate_processes_under(dir: &Path) -> usize {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    if !dir.is_dir() {
+        return 0;
+    }
+    let dir_norm = normalize_win_path(dir);
+    if dir_norm.is_empty() {
+        return 0;
+    }
+    let prefix = format!("{dir_norm}\\");
+    let self_pid = std::process::id();
+    let mut killed = 0usize;
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return 0;
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                let pid = pe.th32ProcessID;
+                if pid != 0 && pid != self_pid {
+                    let h = OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                        0,
+                        pid,
+                    );
+                    if !h.is_null() {
+                        let mut buf = [0u16; 1024];
+                        let mut len = buf.len() as u32;
+                        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                            let img_raw = String::from_utf16_lossy(&buf[..len as usize]);
+                            let img_clean = img_raw.strip_prefix(r"\\?\").unwrap_or(&img_raw);
+                            let img_norm = normalize_win_path(Path::new(img_clean));
+                            if img_norm.starts_with(&prefix) {
+                                if TerminateProcess(h, 1) != 0 {
+                                    WaitForSingleObject(h, 2000);
+                                    killed += 1;
+                                }
+                            }
+                        }
+                        CloseHandle(h);
+                    }
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = ptr::null::<u8>();
+        CloseHandle(snap);
+    }
+
+    killed
+}
+
+#[cfg(not(windows))]
+pub fn terminate_processes_under(_dir: &Path) -> usize {
+    0
 }

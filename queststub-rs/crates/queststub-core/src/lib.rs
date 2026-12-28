@@ -40,8 +40,8 @@ impl From<std::io::Error> for StubError {
 }
 
 pub use access::{
-    check_access, device_id_hash, evaluate_banlist, watch_access_step, Banlist, BannedEntry,
-    DEFAULT_BANLIST_URL,
+    check_access, device_id_hash, evaluate_banlist, watch_access_status, watch_access_step,
+    AccessDenial, Banlist, BannedEntry, DEFAULT_BANLIST_URL,
 };
 pub use gamelist::{
     download_url_with_progress, fetch_game_icon, find_by_id, is_valid_icon_hash,

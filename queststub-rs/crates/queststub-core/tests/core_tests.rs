@@ -13,8 +13,8 @@ use queststub_core::runner::{ProcessHandle, ProcessSpawner, Runner};
 use queststub_core::{
     check_access, default_exe_name, device_id_hash, evaluate_banlist, fetch_game_icon,
     find_by_id, load_game_list, meta_cache_path, parse_games, parse_sha256_manifest,
-    parsed_cache_path, search, sha256_hex, split_exe_name, stub_target, watch_access_step,
-    HttpRequest, HttpResponse, HttpTransport, LoadSource, StubError,
+    parsed_cache_path, search, sha256_hex, split_exe_name, stub_target, watch_access_status,
+    watch_access_step, HttpRequest, HttpResponse, HttpTransport, LoadSource, StubError,
 };
 
 struct TempDir(PathBuf);
@@ -533,6 +533,48 @@ fn banlist_fail_closed_and_matching() {
     let (rev2, r2) = watch_access_step("https://example.com/api/check", &dev, "1.0.0", rev1.as_deref(), &t_watch);
     assert_eq!(rev2.as_deref(), Some("43"));
     assert_eq!(r2.unwrap_err().to_string(), "Banned live");
+
+    // watch_access_status distinguishes server ban (is_banned=true) vs offline error (is_banned=false)
+    let (_, ban_denial) = watch_access_status("https://example.com/api/check", &dev, "1.0.0", rev1.as_deref(), &t_watch);
+    let bd = ban_denial.unwrap_err();
+    assert!(bd.is_banned);
+    assert_eq!(bd.reason, "Banned live");
+
+    let (_, net_denial) = watch_access_status("https://example.com/api/check", &dev, "1.0.0", None, &t_err);
+    assert!(!net_denial.unwrap_err().is_banned);
+}
+
+#[test]
+fn runner_purge_on_ban_stops_and_deletes_games() {
+    let tmp = TempDir::new("qs_purge");
+    let stub = tmp.path().join("stub.exe");
+    fs::write(&stub, b"MZ-fake-stub").unwrap();
+    let games = tmp.path().join("games");
+    let procs = Arc::new(Mutex::new(Vec::new()));
+    let mut runner = Runner::new(
+        &games,
+        &stub,
+        None,
+        Box::new(FakeSpawner {
+            next_pid: Cell::new(200),
+            procs: procs.clone(),
+        }),
+    );
+
+    runner.start("111111111", "Alpha", "a.exe").unwrap();
+    runner.start("222222222", "Beta", "b.exe").unwrap();
+    assert!(games.join("111111111").is_dir());
+    assert!(games.join("222222222").is_dir());
+
+    let (killed, removed, errors) = runner.purge_on_ban();
+    assert!(errors.is_empty());
+    assert_eq!(killed, 2);
+    assert_eq!(removed.len(), 2);
+    assert!(runner.running.is_empty());
+    assert!(!games.join("111111111").exists());
+    assert!(!games.join("222222222").exists());
+    assert!(!*procs.lock().unwrap()[0].lock().unwrap());
+    assert!(!*procs.lock().unwrap()[1].lock().unwrap());
 }
 
 #[test]

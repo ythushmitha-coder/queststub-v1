@@ -13,9 +13,9 @@ use std::thread;
 use queststub_core::gamelist::{now_unix_secs, WinHttpTransport};
 use queststub_core::{
     default_exe_name, device_id_hash, fetch_game_icon, find_by_id, is_valid_app_id,
-    load_cached_games, load_game_file, refresh_game_list, search_indices, watch_access_step,
-    DiscordRpc, ExeEntry, Game, LoadSource, Runner, StdPipeConnector, StdProcessSpawner,
-    CACHE_TTL_SECS, DEFAULT_BANLIST_URL, DETECTABLE_URL,
+    load_cached_games, load_game_file, refresh_game_list, search_indices, watch_access_status,
+    AccessDenial, DiscordRpc, ExeEntry, Game, LoadSource, Runner, StdPipeConnector,
+    StdProcessSpawner, CACHE_TTL_SECS, DEFAULT_BANLIST_URL, DETECTABLE_URL,
 };
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
@@ -116,7 +116,7 @@ enum WorkerMsg {
         gen: u64,
         png_bytes: Option<Vec<u8>>,
     },
-    AccessChecked(Result<(), String>),
+    AccessChecked(Result<(), AccessDenial>),
 }
 
 enum UiEffect {
@@ -838,7 +838,7 @@ impl AppState {
             let mut known_rev: Option<String> = None;
             let mut first = true;
             while !stop.load(Ordering::Relaxed) {
-                let (next_rev, res) = watch_access_step(
+                let (next_rev, res) = watch_access_status(
                     &url,
                     &dev,
                     env!("CARGO_PKG_VERSION"),
@@ -849,7 +849,7 @@ impl AppState {
                 let is_ok = res.is_ok();
                 known_rev = next_rev;
 
-                let _ = tx.send(WorkerMsg::AccessChecked(res.map_err(|e| e.to_string())));
+                let _ = tx.send(WorkerMsg::AccessChecked(res));
                 unsafe {
                     PostMessageW(hwnd_raw as HWND, WM_APP_WORKER, 0, 0);
                 }
@@ -1047,7 +1047,8 @@ impl AppState {
                         effects.push(UiEffect::EnableStart(self.selected.is_some()));
                         self.push_rpc_ui(effects);
                     }
-                    Err(reason) => {
+                    Err(denial) => {
+                        let reason = denial.reason;
                         let changed = !matches!(&self.access, AccessState::Denied(prev) if prev == &reason);
                         self.access = AccessState::Denied(reason.clone());
                         if !self.runner.running.is_empty() {
@@ -1057,6 +1058,21 @@ impl AppState {
                         }
                         if self.rpc.active() {
                             self.rpc.stop();
+                        }
+                        if denial.is_banned {
+                            let (killed, removed, errs) = self.runner.purge_on_ban();
+                            if killed > 0 || !removed.is_empty() {
+                                self.push_log(
+                                    &format!(
+                                        "Ban enforcement: stopped {killed} stub process(es) and deleted {} game folder(s).",
+                                        removed.len()
+                                    ),
+                                    effects,
+                                );
+                            }
+                            for err in errs {
+                                self.push_log(&format!("Ban cleanup error: {err}"), effects);
+                            }
                         }
                         effects.push(UiEffect::EnableStart(false));
                         self.push_rpc_ui(effects);
