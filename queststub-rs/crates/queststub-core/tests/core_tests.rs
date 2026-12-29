@@ -548,10 +548,32 @@ fn banlist_fail_closed_and_matching() {
     let (_, ban_denial) = watch_access_status("https://example.com/api/check", &dev, "1.0.0", rev1.as_deref(), &t_watch);
     let bd = ban_denial.unwrap_err();
     assert!(bd.is_banned);
+    assert!(!bd.is_transient);
     assert_eq!(bd.reason, "Banned live");
 
     let (_, net_denial) = watch_access_status("https://example.com/api/check", &dev, "1.0.0", None, &t_err);
-    assert!(!net_denial.unwrap_err().is_banned);
+    let nd = net_denial.unwrap_err();
+    assert!(!nd.is_banned);
+    assert!(nd.is_transient);
+
+    // HTTP 500 -> transient=true, is_banned=false
+    let t_500 = MockTransport {
+        calls: Cell::new(0),
+        last_req: Default::default(),
+        handler: Box::new(|_| {
+            Ok(HttpResponse {
+                status: 500,
+                body: Vec::new(),
+                content_encoding: None,
+                etag: None,
+                last_modified: None,
+            })
+        }),
+    };
+    let (_, d500) = watch_access_status("https://example.com/api/check", &dev, "1.0.0", None, &t_500);
+    let d500 = d500.unwrap_err();
+    assert!(!d500.is_banned);
+    assert!(d500.is_transient);
 }
 
 #[test]

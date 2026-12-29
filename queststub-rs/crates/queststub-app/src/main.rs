@@ -15,7 +15,8 @@ use queststub_core::{
     cleanup_old_updater_files, default_exe_name, device_id_hash, download_and_apply_update,
     evaluate_update_requirement, fetch_game_icon, find_by_id, is_valid_app_id,
     load_cached_games, load_game_file, load_settings, probe_discord_user, refresh_game_list,
-    report_discord_event, save_settings, search_indices, watch_access_full, AccessStatus, AppSettings, DiscordRpc, DiscordUser, ExeEntry, Game, LoadSource, Runner,
+    report_discord_event, save_settings, search_indices, watch_access_full, AccessDenial,
+    AccessStatus, AppSettings, DiscordRpc, DiscordUser, ExeEntry, Game, LoadSource, Runner,
     StdPipeConnector, StdProcessSpawner, UpdatePolicy, UpdateState, CACHE_TTL_SECS,
     DEFAULT_BANLIST_URL, DETECTABLE_URL,
 };
@@ -102,11 +103,18 @@ const IDC_SET_COPY_BTN: i32 = 158;
 
 const DEFAULT_RELEASE_DOWNLOAD: &str =
     "https://github.com/ythushmitha-coder/queststub-v1/releases/latest/download";
+const RECONNECT_GRACE_SECS: u64 = 60;
+const STARTUP_GRACE_SECS: u64 = 15;
 
 #[derive(Clone, PartialEq, Eq)]
 enum AccessState {
     Checking,
     Allowed,
+    Reconnecting {
+        since: std::time::Instant,
+        reason: String,
+        last_shown_secs: u64,
+    },
     Denied(String),
 }
 
@@ -430,6 +438,8 @@ struct AppState {
     banlist_url: String,
     access: AccessState,
     access_notified: bool,
+    startup_since: std::time::Instant,
+    startup_retry_logged: bool,
     access_stop: Arc<AtomicBool>,
     settings_file: PathBuf,
     app_settings: AppSettings,
@@ -941,7 +951,9 @@ impl AppState {
     }
 
     fn start_allowed(&self) -> bool {
-        self.access == AccessState::Allowed && !self.update_required_lock && !self.updating
+        matches!(self.access, AccessState::Allowed | AccessState::Reconnecting { .. })
+            && !self.update_required_lock
+            && !self.updating
     }
 
     fn push_rpc_ui(&self, effects: &mut Vec<UiEffect>) {
@@ -986,16 +998,19 @@ impl AppState {
                     &WinHttpTransport,
                 );
                 let got_rev = status.rev.is_some();
-                let is_ok = status.result.is_ok();
-                known_rev = status.rev.clone();
+                let (is_ok, is_transient) = match &status.result {
+                    Ok(_) => (true, false),
+                    Err(d) => (false, d.is_transient),
+                };
+                known_rev = if is_transient { None } else { status.rev.clone() };
 
                 let _ = tx.send(WorkerMsg::AccessChecked(status));
                 unsafe {
                     PostMessageW(hwnd_raw as HWND, WM_APP_WORKER, 0, 0);
                 }
 
-                if !url.contains("/api/check") || (!is_ok && !got_rev) {
-                    let delay_ms = if first { 1500 } else { 2500 };
+                if !url.contains("/api/check") || is_transient || (!is_ok && !got_rev) {
+                    let delay_ms = if first { 1500 } else { 3000 };
                     for _ in 0..(delay_ms / 250) {
                         if stop.load(Ordering::Relaxed) {
                             break;
@@ -1201,9 +1216,54 @@ impl AppState {
         ));
     }
 
+    fn enforce_denial(&mut self, denial: AccessDenial, effects: &mut Vec<UiEffect>) {
+        let reason = denial.reason;
+        let changed = !matches!(&self.access, AccessState::Denied(prev) if prev == &reason);
+        self.access = AccessState::Denied(reason.clone());
+        if !self.runner.running.is_empty() {
+            self.runner.stop_all();
+            self.run_keys.clear();
+            effects.push(UiEffect::ClearRunRows);
+        }
+        if self.rpc.active() {
+            self.rpc.stop();
+        }
+        if denial.is_banned {
+            let (killed, removed, errs) = self.runner.purge_on_ban();
+            if killed > 0 || !removed.is_empty() {
+                self.push_log(
+                    &format!(
+                        "Ban enforcement: stopped {killed} stub process(es) and deleted {} game folder(s).",
+                        removed.len()
+                    ),
+                    effects,
+                );
+            }
+            for err in errs {
+                self.push_log(&format!("Ban cleanup error: {err}"), effects);
+            }
+        }
+        effects.push(UiEffect::EnableStart(false));
+        effects.push(UiEffect::SetText(
+            IDC_BANNER_VER,
+            format!("v{} (Access denied)", env!("CARGO_PKG_VERSION")),
+        ));
+        self.push_rpc_ui(effects);
+        if changed {
+            self.push_log(&format!("ACCESS DENIED: {reason}"), effects);
+        }
+        if !self.access_notified {
+            self.access_notified = true;
+            effects.push(UiEffect::ShowAccessDenied {
+                reason,
+                device_id: self.device_id.clone(),
+            });
+        }
+    }
+
     fn start_selected(&mut self, combo_idx: isize, combo_text: &str, effects: &mut Vec<UiEffect>) {
         match &self.access {
-            AccessState::Allowed => {}
+            AccessState::Allowed | AccessState::Reconnecting { .. } => {}
             AccessState::Checking => {
                 self.push_log("Verifying access... please wait a moment.", effects);
                 return;
@@ -1380,10 +1440,18 @@ impl AppState {
                 }
                 WorkerMsg::AccessChecked(status) => match status.result {
                     Ok(policy_opt) => {
-                        let first = self.access != AccessState::Allowed;
+                        let was_reconnecting = matches!(self.access, AccessState::Reconnecting { .. });
+                        let first = matches!(self.access, AccessState::Checking | AccessState::Denied(_));
                         self.access = AccessState::Allowed;
                         self.access_notified = false;
-                        if first {
+                        self.startup_retry_logged = false;
+                        if was_reconnecting {
+                            self.push_log("Reconnected — access verified.", effects);
+                            effects.push(UiEffect::SetText(
+                                IDC_BANNER_VER,
+                                format!("v{}", env!("CARGO_PKG_VERSION")),
+                            ));
+                        } else if first {
                             self.push_log("Access verified.", effects);
                         }
                         if let Some(policy) = policy_opt {
@@ -1394,43 +1462,52 @@ impl AppState {
                         self.push_rpc_ui(effects);
                     }
                     Err(denial) => {
-                        let reason = denial.reason;
-                        let changed = !matches!(&self.access, AccessState::Denied(prev) if prev == &reason);
-                        self.access = AccessState::Denied(reason.clone());
-                        if !self.runner.running.is_empty() {
-                            self.runner.stop_all();
-                            self.run_keys.clear();
-                            effects.push(UiEffect::ClearRunRows);
-                        }
-                        if self.rpc.active() {
-                            self.rpc.stop();
-                        }
-                        if denial.is_banned {
-                            let (killed, removed, errs) = self.runner.purge_on_ban();
-                            if killed > 0 || !removed.is_empty() {
-                                self.push_log(
-                                    &format!(
-                                        "Ban enforcement: stopped {killed} stub process(es) and deleted {} game folder(s).",
-                                        removed.len()
-                                    ),
-                                    effects,
-                                );
+                        if !denial.is_banned && denial.is_transient {
+                            match &mut self.access {
+                                AccessState::Allowed => {
+                                    self.push_log(
+                                        &format!(
+                                            "Connection interrupted ({}). Reconnecting for {RECONNECT_GRACE_SECS}s without stopping running stubs...",
+                                            denial.reason
+                                        ),
+                                        effects,
+                                    );
+                                    self.access = AccessState::Reconnecting {
+                                        since: std::time::Instant::now(),
+                                        reason: denial.reason,
+                                        last_shown_secs: RECONNECT_GRACE_SECS,
+                                    };
+                                    effects.push(UiEffect::SetText(
+                                        IDC_BANNER_VER,
+                                        format!("Reconnecting... ({RECONNECT_GRACE_SECS}s)"),
+                                    ));
+                                }
+                                AccessState::Reconnecting { reason, .. } => {
+                                    *reason = denial.reason;
+                                }
+                                AccessState::Checking => {
+                                    if self.startup_since.elapsed().as_secs() < STARTUP_GRACE_SECS {
+                                        if !self.startup_retry_logged {
+                                            self.startup_retry_logged = true;
+                                            self.push_log(
+                                                &format!("Access check temporary issue ({}). Retrying automatically...", denial.reason),
+                                                effects,
+                                            );
+                                            effects.push(UiEffect::SetText(
+                                                IDC_BANNER_VER,
+                                                "Reconnecting...".to_string(),
+                                            ));
+                                        }
+                                    } else {
+                                        self.enforce_denial(denial, effects);
+                                    }
+                                }
+                                AccessState::Denied(_) => {
+                                    self.enforce_denial(denial, effects);
+                                }
                             }
-                            for err in errs {
-                                self.push_log(&format!("Ban cleanup error: {err}"), effects);
-                            }
-                        }
-                        effects.push(UiEffect::EnableStart(false));
-                        self.push_rpc_ui(effects);
-                        if changed {
-                            self.push_log(&format!("ACCESS DENIED: {reason}"), effects);
-                        }
-                        if !self.access_notified {
-                            self.access_notified = true;
-                            effects.push(UiEffect::ShowAccessDenied {
-                                reason,
-                                device_id: self.device_id.clone(),
-                            });
+                        } else {
+                            self.enforce_denial(denial, effects);
                         }
                     }
                 },
@@ -1485,6 +1562,40 @@ impl AppState {
     }
 
     fn tick(&mut self, effects: &mut Vec<UiEffect>) {
+        let mut timed_out_reason: Option<String> = None;
+        if let AccessState::Reconnecting {
+            since,
+            reason,
+            last_shown_secs,
+        } = &mut self.access
+        {
+            let elapsed = since.elapsed().as_secs();
+            if elapsed >= RECONNECT_GRACE_SECS {
+                timed_out_reason = Some(format!(
+                    "{reason} (reconnect timed out after {RECONNECT_GRACE_SECS}s)"
+                ));
+            } else {
+                let rem = RECONNECT_GRACE_SECS - elapsed;
+                if rem != *last_shown_secs {
+                    *last_shown_secs = rem;
+                    effects.push(UiEffect::SetText(
+                        IDC_BANNER_VER,
+                        format!("Reconnecting... ({rem}s)"),
+                    ));
+                }
+            }
+        }
+        if let Some(reason) = timed_out_reason {
+            self.enforce_denial(
+                AccessDenial {
+                    reason,
+                    is_banned: false,
+                    is_transient: true,
+                },
+                effects,
+            );
+        }
+
         let reaped = self.runner.reap();
         for s in reaped {
             if let Some(pos) = self.run_keys.iter().position(|k| k == &s.key) {
@@ -2187,6 +2298,8 @@ unsafe fn init_ui(hwnd: HWND) {
         banlist_url,
         access: AccessState::Checking,
         access_notified: false,
+        startup_since: std::time::Instant::now(),
+        startup_retry_logged: false,
         access_stop: Arc::new(AtomicBool::new(false)),
         settings_file,
         app_settings,

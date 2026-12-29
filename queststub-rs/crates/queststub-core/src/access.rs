@@ -129,6 +129,7 @@ pub(crate) fn parse_semver(v: &str) -> (u64, u64, u64) {
 pub struct AccessDenial {
     pub reason: String,
     pub is_banned: bool,
+    pub is_transient: bool,
 }
 
 fn check_banlist_struct(list: &Banlist, device_id: &str, app_version: &str) -> Result<(), AccessDenial> {
@@ -142,6 +143,7 @@ fn check_banlist_struct(list: &Banlist, device_id: &str, app_version: &str) -> R
         return Err(AccessDenial {
             reason: default_msg.to_string(),
             is_banned: true,
+            is_transient: false,
         });
     }
 
@@ -152,6 +154,7 @@ fn check_banlist_struct(list: &Banlist, device_id: &str, app_version: &str) -> R
                     "QuestStub v{app_version} is no longer supported (minimum required: v{min_v}). Please update."
                 ),
                 is_banned: false,
+                is_transient: false,
             });
         }
     }
@@ -169,6 +172,7 @@ fn check_banlist_struct(list: &Banlist, device_id: &str, app_version: &str) -> R
             return Err(AccessDenial {
                 reason: msg.to_string(),
                 is_banned: true,
+                is_transient: false,
             });
         }
     }
@@ -274,17 +278,20 @@ pub fn watch_access_full(
                 result: Err(AccessDenial {
                     reason: format!("Access check failed (internet connection required): {e}"),
                     is_banned: false,
+                    is_transient: true,
                 }),
             };
         }
     };
 
     if resp.status != 200 {
+        let transient = resp.status >= 500 || resp.status == 429;
         return AccessStatus {
             rev: fallback_rev,
             result: Err(AccessDenial {
                 reason: format!("Access check failed (server returned HTTP {}).", resp.status),
                 is_banned: false,
+                is_transient: transient,
             }),
         };
     }
@@ -297,6 +304,7 @@ pub fn watch_access_full(
                 result: Err(AccessDenial {
                     reason: e.to_string(),
                     is_banned: false,
+                    is_transient: true,
                 }),
             };
         }
@@ -310,6 +318,7 @@ pub fn watch_access_full(
                 result: Err(AccessDenial {
                     reason: "Access verification failed (invalid banlist format).".to_string(),
                     is_banned: false,
+                    is_transient: true,
                 }),
             };
         }
